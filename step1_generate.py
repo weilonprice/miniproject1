@@ -210,6 +210,5 @@ def main() -> None:
         log_dir=args.log_dir,
     )
 
-
 if __name__ == "__main__":
     main()
