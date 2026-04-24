@@ -98,13 +98,6 @@ def multi_turn_conversation(client: Anthropic) -> None:
     print(f"\nYou: {history[-1]['content']}")
     print(f"Claude: {response.content[0].text}")
  
-'''
-Step 1 (Generation): A single structured prompt → 
-LLM (with Instructor for schema-safe output) → 
-Q&A items that conform to the 7-field schema defined below. 
-The prompt is parameterized by repair category so all 5 categories are covered. 
-'''
- 
 def main() -> None:
     client = get_client()
  
@@ -121,6 +114,13 @@ def main() -> None:
             sys.exit(1)
         return
  
+    '''
+    Step 1 (Generation): A single structured prompt → 
+    LLM (with Instructor for schema-safe output) → 
+    Q&A items that conform to the 7-field schema defined below. 
+    The prompt is parameterized by repair category so all 5 categories are covered. 
+    '''
+
     # Otherwise, run all three demo tests.
     try:
         basic_message(client, "In one sentence, what is the Anthropic API?")
