@@ -1,0 +1,610 @@
+## 🎯 Project Goal
+
+Build an automated pipeline that generates high-quality synthetic Q\&A data for a Home DIY Repair assistant. The pipeline must generate structured repair guidance, run data-quality checks (deduplication + category-distribution comparison against a Hugging Face benchmark), label each item across **6 quality dimensions** using **both human review and an independent LLM-as-Judge**, log results and trace segments, and then retrace poorly performing segments to iteratively improve the generation prompt.
+
+**Core Challenge**: Create a system that not only generates realistic DIY repair data but also understands what makes repair guidance "good" or "bad" by comparing human judgments against an LLM judge on the same 6 dimensions, and then proves it works by demonstrating measurable, data-driven improvement through prompt correction.
+
+***
+
+## 🧠 The Problem Context
+
+Training a reliable DIY repair assistant requires large amounts of accurate, safe, and practical Q\&A data. Manually authoring thousands of repair scenarios is expensive and slow. The solution is **synthetic data generation**: using LLMs to produce the training data automatically.
+
+The challenge: LLMs don't always produce useful repair advice. They might give dangerously incomplete electrical guidance, recommend exotic tools a homeowner couldn't possibly own, or produce vague tips that don't actually help anyone fix anything.
+
+Your job is to build a system that:
+
+* **<span style="font-size: 14px;">Generates</span>**<span style="font-size: 14px;"> diverse DIY repair Q\&A pairs at scale from a single structured prompt</span>
+* **<span style="font-size: 14px;">Checks data quality</span>**<span style="font-size: 14px;"> by deduplicating within the generated set and comparing its category distribution against the benchmark</span>
+* **<span style="font-size: 14px;">Labels</span>**<span style="font-size: 14px;"> each item on 6 quality dimensions via a human CLI reviewer</span>
+* **<span style="font-size: 14px;">Judges</span>**<span style="font-size: 14px;"> each item on the same 6 dimensions via an independent LLM-as-Judge</span>
+* **<span style="font-size: 14px;">Logs</span>**<span style="font-size: 14px;"> per-item results and trace segments so human and LLM labels can be compared side by side</span>
+* **<span style="font-size: 14px;">Retraces</span>**<span style="font-size: 14px;"> the worst-performing segments, improves the generation prompt, and re-runs to prove measurable improvement</span>
+
+This mirrors a real-world MLOps workflow (generate, evaluate, diagnose, and fix) applied to a data generation pipeline.
+
+***
+
+## 🔁 System Architecture Overview
+
+Your pipeline should consist of **six sequential steps**:
+
+**Step 1 (Generation)**: A single structured prompt → LLM (with Instructor for schema-safe output) → Q\&A items that conform to the 7-field schema defined below. The prompt is parameterized by repair category so all 5 categories are covered.
+
+**Step 2 (Data Quality — First-Pass Gate)**: Validate each generated item before it advances to labeling. Per-item checks: (a) **schema/structural validation** (Pydantic — all 7 fields present, <span style="font-size: 1em;">`steps`</span> ≥ 3, <span style="font-size: 1em;">`tools_required`</span> ≥ 1, <span style="font-size: 1em;">`tips`</span> ≥ 1, <span style="font-size: 1em;">`safety_info`</span> non-empty), and (b) **lightweight per-dimension pre-checks** (cheap rule/heuristic gates on each of the 6 dimensions — e.g., <span style="font-size: 1em;">`safety_info`</span> length for D2, generic-phrase block-list for D2/D6, tool-string block-list for D3). Batch-level checks: **deduplication** within the generated set (normalized <span style="font-size: 1em;">`question`</span> match or embedding similarity) and **distribution thresholds** — each of the 5 categories must be ≥ 20% of the set (matching the Hugging Face benchmark's uniform distribution, within a small tolerance). Items that fail any per-item check are **dropped**; if the gate pass rate is low or a category is under-represented, **improve the prompt or switch model and regenerate Step 1**. Only items that clear Step 2 proceed to Steps 3–4.
+
+**Step 3 (Human Labeling — 6 Dimensions)**: A simple Python CLI walks a reviewer through each item and collects **binary pass/fail** labels on all 6 quality dimensions. Labels are saved per item with a <span style="font-size: 1em;">`trace_id`</span>.
+
+**Step 4 (LLM-as-Judge — 6 Dimensions)**: An independent LLM judge (different prompt, lower temperature, structured output) scores the **same 6 dimensions** for every item.
+
+**Step 5 (Analysis & Visualization)**: Aggregate the human labels, the LLM judge labels, and the Step 2 gate results into segment-level metrics (per-dim pass rate, per-dim human/LLM agreement, category distribution). Group items into **trace segments** (by category, by prompt variant — baseline vs. corrected, optionally by difficulty). Produce all charts listed in the Visualization Requirements section. This is the diagnostic input to Step 6.
+
+**Step 6 (Iteration — Judge Calibration → Generator Correction)**: A **two-phase** loop.
+
+* **<span style="font-size: 14px;">Phase A — Judge calibration</span>**<span style="font-size: 14px;">: If human/LLM agreement is below 80% on any dimension, iterate the **LLM-as-Judge prompt** (tighten the dimension rubric, add pass/fail examples, clarify edge cases) and re-run Step 4 on the same items. Repeat until every dimension reaches ≥ 80% agreement. Do **not** move to Phase B while the judge is miscalibrated.</span>
+* **<span style="font-size: 14px;">Phase B — Generator correction</span>**<span style="font-size: 14px;">: Once the judge is trusted, rank trace segments by overall pass rate, identify the worst segment × worst dimension, and iterate the **generation prompt** for the affected category/variant. Re-run Steps 1–5 and compute the before/after improvement ratio.</span>
+
+**Ask clarifying questions if the failure cause is ambiguous** — don't guess at prompt fixes.
+
+Each step should be independently runnable and produce output that feeds the next step. The system should support re-running just Step 6 after prompt corrections without regenerating the baseline data.
+
+### Logging & Evidence (cross-cutting)
+
+Every step must write logs so the pipeline is auditable and results are reproducible. Minimum requirements per step:
+
+* **<span style="font-size: 14px;">Step 1</span>**<span style="font-size: 14px;">: Per-item record of prompt variant, category, timestamp, model name, and raw LLM response.</span>
+* **<span style="font-size: 14px;">Step 2</span>**<span style="font-size: 14px;">: Per-item gate result (which checks passed/failed) + batch-level dedup count, per-category counts, and distribution pass/fail.</span>
+* **<span style="font-size: 14px;">Step 3</span>**<span style="font-size: 14px;">: Per-item human label record (`trace_id`,</span> <span style="background-color: rgb(38, 38, 38);">`labeler: human`, 6-dim pass/fail, timestamp).</span>
+* **<span style="font-size: 14px;">Step 4</span>**<span style="font-size: 14px;">: Per-item LLM-judge label record (`trace_id`,</span> <span style="background-color: rgb(38, 38, 38);">`labeler: llm_judge`, judge prompt version, 6-dim pass/fail, timestamp).</span>
+* **<span style="font-size: 14px;">Step 5</span>**<span style="font-size: 14px;">: Segment-level metrics JSON and all chart PNGs.</span>
+* **<span style="font-size: 14px;">Step 6</span>**<span style="font-size: 14px;">: Iteration Log entry for every prompt change (generator **or** judge) with hypothesis, before/after metrics, and decision.</span>
+
+A single **per-item trace record** is assembled across Steps 1–4 so any item's history — which prompt produced it, whether it cleared the gate, how the human labeled it, how the judge labeled it — can be audited end-to-end.
+
+***
+
+## Benchmark Dataset
+
+You are provided with a **benchmark dataset** available on Hugging Face: [dipenbhuva/home-diy-repair-qa](https://huggingface.co/datasets/dipenbhuva/home-diy-repair-qa). This dataset contains **5,000 high-quality DIY repair Q\&A items** produced and curated by the course instructors.
+
+**Purpose**: In this pipeline the benchmark is used **only as a distribution reference in Step 2**. The benchmark is uniformly balanced (1,000 items per category → 20% each) and this is the distribution threshold your generated set must match per category (within a small tolerance). The benchmark is **not** used for labeling — all labels (human and LLM-as-Judge) are applied to your generated items.
+
+**What makes the benchmark dataset the standard**:
+
+* <span style="font-size: 14px;">Every item has a substantial, narrative-style answer (typically 700–1,300 characters) that weaves together the tools, steps, safety warnings, and tips into a coherent response, not just a list of fields stitched together</span>
+* <span style="font-size: 14px;">Safety information is always **specific to the hazards of the particular repair** (e.g., "Turn off the breaker before removing the outlet cover plate", not "Be careful" or "Stay safe")</span>
+* <span style="font-size: 14px;">Tips provide **non-obvious, task-specific advice** that a beginner would not know</span>
+* <span style="font-size: 14px;">Tools listed are items a typical homeowner would realistically own or could purchase at a hardware store</span>
+* <span style="font-size: 14px;">Steps are concrete and specific enough to follow without guessing. They include quantities, measurements, or observable indicators where relevant</span>
+* <span style="font-size: 14px;">All 5 repair categories are represented with equal coverage (1,000 items each → 20% per category)</span>
+
+**How you will use it**:
+
+* **<span style="font-size: 14px;">Distribution threshold (Step 2)</span>**<span style="font-size: 14px;">: After generation, compute the per-category count of your generated set. Each of the 5 categories must be ≥ 20% of the set (matching the benchmark's uniform distribution, within a small tolerance). If a category falls below the threshold, iterate the prompt or category weighting and regenerate until the threshold is met.</span>
+
+You are **not** expected to replicate this dataset. You are expected to generate data whose category distribution matches the benchmark's uniform 20%-per-category split.
+
+***
+
+## 📐 Data Quality Requirements
+
+Your generated dataset is evaluated on structural correctness (valid JSON, required fields present) **and** on **6 quality dimensions** that reflect what makes repair guidance actually useful to a homeowner. Both the **human reviewer (Step 3)** and the **LLM-as-Judge (Step 4)** label each item on the **same 6 dimensions** using binary pass/fail scores (1 = pass, 0 = fail).
+
+### The 6 Quality Dimensions
+
+| #  | Dimension                 | Requirement                                                                                                                                                                                                                                                                                         |
+| -- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1 | **Answer Completeness**   | The <span style="font-size: 1em;">`answer`</span> contains enough detail for a homeowner to actually complete the repair end to end (tools, concrete steps, safety, a useful tip). Answers that stop short or omit key stages fail.                                                                 |
+| D2 | **Safety Specificity**    | <span style="font-size: 1em;">`safety_info`</span> names **the specific hazard** of this repair and **the specific precaution** to take. Generic phrases ("be careful", "use caution", "stay safe") fail.                                                                                           |
+| D3 | **Tool Realism**          | Every item in <span style="font-size: 1em;">`tools_required`</span> is something a typical homeowner already owns or could buy at a general hardware store for under \$50. No professional, specialty, or trade-only tools.                                                                         |
+| D4 | **Scope Appropriateness** | The repair is within realistic DIY capability. If professional help is genuinely needed (e.g., gas lines, panel work), the <span style="font-size: 1em;">`answer`</span> says so clearly rather than giving amateur instructions.                                                                   |
+| D5 | **Context Clarity**       | <span style="font-size: 1em;">`question`</span> and <span style="font-size: 1em;">`answer`</span> contain enough context to understand the problem, and the <span style="font-size: 1em;">`answer`</span> directly addresses the specific <span style="font-size: 1em;">`equipment_problem`</span>. |
+| D6 | **Tip Usefulness**        | <span style="font-size: 1em;">`tips`</span> provide non-obvious, task-specific advice that adds value beyond the steps. Tips that merely restate a step or offer generic encouragement fail.                                                                                                        |
+
+These 6 dimensions are used **identically** by the human reviewer and the LLM-as-Judge. An item is considered an **overall pass** if **all 6 dimensions pass**.
+
+### Quality Thresholds
+
+Your generated dataset must meet these minimum thresholds when evaluated by the LLM-as-Judge:
+
+| Threshold                                                  | Target             |
+| ---------------------------------------------------------- | ------------------ |
+| D1 Answer Completeness pass rate                           | ≥ 85% of items     |
+| D2 Safety Specificity pass rate                            | ≥ 90% of items     |
+| D3 Tool Realism pass rate                                  | ≥ 95% of items     |
+| D4 Scope Appropriateness pass rate                         | ≥ 95% of items     |
+| D5 Context Clarity pass rate                               | ≥ 90% of items     |
+| D6 Tip Usefulness pass rate                                | ≥ 85% of items     |
+| **Overall pass rate** (all 6 dimensions pass on same item) | **≥ 80% of items** |
+| **Human vs. LLM agreement**                                | ≥ 80% per dim      |
+
+If human and LLM-as-Judge disagree on more than 20% of items for any given dimension, treat the judge prompt as miscalibrated and revise it before trusting its scores.
+
+***
+
+## 📊 Success Metrics
+
+| Metric                                         | Target                                                                                                                                                |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Baseline overall failure rate (initial prompt) | Establish a baseline ≥ 15% overall failure rate                                                                                                       |
+| Post-correction failure rate                   | **≤ 20% of the baseline** (i.e. > 80% reduction)                                                                                                      |
+| Structural validation pass rate                | ≥ 95% of generated items pass schema validation                                                                                                       |
+| Coverage across repair categories              | All 5 repair domains represented in generated data                                                                                                    |
+| Data quality gate (Step 2)                     | Items pass schema + per-dim pre-checks before labeling; dedup applied; each category ≥ 20% of the generated set (benchmark-aligned, within tolerance) |
+| Dimensions evaluated                           | All **6** dimensions scored by **both** the human reviewer and the LLM-as-Judge                                                                       |
+| Overall quality pass rate (per LLM judge)      | ≥ 80% of generated items pass all 6 dimensions                                                                                                        |
+| Human vs. LLM agreement                        | ≥ 80% per dimension                                                                                                                                   |
+| Minimum dataset size                           | ≥ 50 Q\&A pairs per pipeline run (human-label at least 20)                                                                                            |
+
+The core deliverable is the **before/after comparison**: your corrected prompt must demonstrate a measurable drop in failure rate across the 6 dimensions, for both the human labels and the LLM judge.
+
+***
+
+## 🛠 Technical Requirements
+
+### Required Technology Stack
+
+* **<span style="font-size: 14px;">Python 3.10+</span>**<span style="font-size: 14px;">: Core language</span>
+* **<span style="font-size: 14px;">Pydantic</span>**<span style="font-size: 14px;">: Schema validation with detailed error reporting</span>
+* **<span style="font-size: 14px;">Instructor</span>**<span style="font-size: 14px;">: Structured LLM outputs</span>
+* **<span style="font-size: 14px;">LLM Provider</span>**<span style="font-size: 14px;">: Any LLM-compatible API (GPT-4o, Claude, Gemini, Groq, etc.)</span>
+* **<span style="font-size: 14px;">Matplotlib / Seaborn</span>**<span style="font-size: 14px;">: Failure heatmap and visualization</span>
+* **<span style="font-size: 14px;">No hardcoded repair answers</span>**<span style="font-size: 14px;">: all content must be LLM-generated at runtime</span>
+
+### Optional Enhancements
+
+* **<span style="font-size: 14px;">Pandas</span>**<span style="font-size: 14px;">: Data manipulation and aggregation</span>
+* **<span style="font-size: 14px;">Braintrust</span>**<span style="font-size: 14px;">: Evaluation tracking and logging across runs</span>
+* **<span style="font-size: 14px;">Logfire</span>**<span style="font-size: 14px;">: Observability and tracing for LLM calls</span>
+* **<span style="font-size: 14px;">Pre-commit hooks</span>**<span style="font-size: 14px;">: Code quality (Black, Ruff, MyPy)</span>
+
+***
+
+## 📏 Data Models & Interfaces
+
+Every generated Q\&A item must conform to a structured schema. At minimum, each record must contain:
+
+| Field                                                    | Type            | Description                                                   |
+| -------------------------------------------------------- | --------------- | ------------------------------------------------------------- |
+| <span style="font-size: 1em;">`question`</span>          | string          | A realistic DIY repair question from a homeowner              |
+| <span style="font-size: 1em;">`answer`</span>            | string          | A clear, actionable answer with step-by-step guidance         |
+| <span style="font-size: 1em;">`equipment_problem`</span> | string          | The specific problem being addressed (e.g. "dripping faucet") |
+| <span style="font-size: 1em;">`tools_required`</span>    | list of strings | Tools a typical homeowner would realistically own             |
+| <span style="font-size: 1em;">`steps`</span>             | list of strings | Ordered, numbered repair steps                                |
+| <span style="font-size: 1em;">`safety_info`</span>       | string          | Relevant safety warnings and precautions                      |
+| <span style="font-size: 1em;">`tips`</span>              | list of strings | Practical tips to make the repair easier or more reliable     |
+
+Here is what a correctly generated Q\&A item should look like with all 7 fields populated:
+
+```
+{
+  "question": "My ceiling light fixture is flickering intermittently — how can I fix this myself?",
+  "answer": "Tools: replacement bulb, voltage tester, stable ladder, wire nuts, and screwdriver set\n\n1. Turn off the light and check that the bulb is screwed in firmly — a loose bulb is the most common cause of flickering\n2. Replace the bulb with a known working one to rule out a faulty bulb\n3. If flickering continues, turn off the breaker and verify power is off with a voltage tester\n4. Set up a stable ladder and remove the fixture mounting screws to lower the fixture canopy\n5. Check the wire nut connections — disconnect each one, re‑twist the bare wire ends together tightly, and apply a new wire nut\n\nSafety warning: Turn off the circuit breaker before accessing fixture wiring. Use a stable ladder on a flat surface — never stand on the top step.\n\nAdditional advice: If the fixture flickers only when the furnace or AC kicks on, you may have a loose neutral wire at the breaker panel — this requires an electrician.",
+  "equipment_problem": "Ceiling light fixture flickering intermittently",
+  "tools_required": [
+    "replacement bulb",
+    "voltage tester",
+    "stable ladder",
+    "wire nuts",
+    "screwdriver set"
+  ],
+  "steps": [
+    "Turn off the light and check that the bulb is screwed in firmly — a loose bulb is the most common cause of flickering",
+    "Replace the bulb with a known working one to rule out a faulty bulb",
+    "If flickering continues, turn off the breaker and verify power is off with a voltage tester",
+    "Set up a stable ladder and remove the fixture mounting screws to lower the fixture canopy",
+    "Check the wire nut connections — disconnect each one, re‑twist the bare wire ends together tightly, and apply a new wire nut"
+  ],
+  "safety_info": "Turn off the circuit breaker before accessing fixture wiring. Use a stable ladder on a flat surface — never stand on the top step.",
+  "tips": [
+    "If the fixture flickers only when the furnace or AC kicks on, you may have a loose neutral wire at the breaker panel — this requires an electrician."
+  ]
+}
+```
+
+**Validation rules** (enforced at schema level):
+
+* <span style="font-size: 14px;">`question`</span> <span style="font-family: -apple-system, &#x22;system-ui&#x22;, &#x22;Segoe WPC&#x22;, &#x22;Segoe UI&#x22;, system-ui, Ubuntu, &#x22;Droid Sans&#x22;, sans-serif;">and</span> <span style="background-color: rgb(38, 38, 38);">`answer`</span> <span style="font-family: -apple-system, &#x22;system-ui&#x22;, &#x22;Segoe WPC&#x22;, &#x22;Segoe UI&#x22;, system-ui, Ubuntu, &#x22;Droid Sans&#x22;, sans-serif;">must be non-empty strings</span>
+* <span style="font-size: 14px;">`steps`</span> <span style="font-family: -apple-system, &#x22;system-ui&#x22;, &#x22;Segoe WPC&#x22;, &#x22;Segoe UI&#x22;, system-ui, Ubuntu, &#x22;Droid Sans&#x22;, sans-serif;">must contain at least 3 items</span>
+* <span style="font-size: 14px;">`tools_required`</span> <span style="font-family: -apple-system, &#x22;system-ui&#x22;, &#x22;Segoe WPC&#x22;, &#x22;Segoe UI&#x22;, system-ui, Ubuntu, &#x22;Droid Sans&#x22;, sans-serif;">must contain at least 1 item</span>
+* <span style="font-size: 14px;">`tips`</span> <span style="font-family: -apple-system, &#x22;system-ui&#x22;, &#x22;Segoe WPC&#x22;, &#x22;Segoe UI&#x22;, system-ui, Ubuntu, &#x22;Droid Sans&#x22;, sans-serif;">must contain at least 1 item</span>
+* <span style="font-size: 14px;">`safety_info`</span> <span style="font-family: -apple-system, &#x22;system-ui&#x22;, &#x22;Segoe WPC&#x22;, &#x22;Segoe UI&#x22;, system-ui, Ubuntu, &#x22;Droid Sans&#x22;, sans-serif;">must be present (not empty)</span>
+
+**Per-item Trace Record** (cross-cutting log assembled across Steps 1–4; fuels Step 5 analysis and the Iteration Logs):
+
+* <span style="font-size: 14px;">Which **generator** prompt template/variant was used and which **judge** prompt version</span>
+* <span style="font-size: 14px;">Whether the item cleared the Step 2 gate (and if not, which check failed)</span>
+* <span style="font-size: 14px;">The 6-dim human label record (if labeled)</span>
+* <span style="font-size: 14px;">The 6-dim LLM-judge label record</span>
+* <span style="font-size: 14px;">Per-dim agreement (match / mismatch) between human and judge</span>
+* <span style="font-size: 14px;">Timestamp and model used for each call</span>
+
+***
+
+## 🧪 Key Implementation Challenges
+
+### 1. Prompt Diversity Without Repetition
+
+Your generator must cover 5 distinct repair categories from a single structured prompt. Using a single generic prompt without category conditioning produces homogeneous, low-quality data. Parameterize the prompt with category (and optionally difficulty) so over 50+ samples all 5 categories are naturally represented.
+
+The 5 required categories are:
+
+* **<span style="font-size: 14px;">Appliance Repair</span>**<span style="font-size: 14px;">: refrigerators, washing machines, dryers, dishwashers, ovens</span>
+* **<span style="font-size: 14px;">Plumbing Repair</span>**<span style="font-size: 14px;">: leaks, clogs, fixture repairs, pipe problems</span>
+* **<span style="font-size: 14px;">Electrical Repair</span>**<span style="font-size: 14px;">: outlet replacement, switch repair, light fixture installation (safe homeowner-level work only)</span>
+* **<span style="font-size: 14px;">HVAC Maintenance</span>**<span style="font-size: 14px;">: filter changes, thermostat issues, vent cleaning, basic troubleshooting</span>
+* **<span style="font-size: 14px;">General Home Repair</span>**<span style="font-size: 14px;">: drywall, doors/windows, flooring, basic carpentry</span>
+
+**Why it matters**: A bias toward one repair type creates an unbalanced dataset that won't generalize and will not match the benchmark's distribution in Step 2.
+
+### 2. Data Quality Gate (Step 2)
+
+Step 2 is a **first-pass gate** that decides which generated items are valid enough to be accepted for labeling in Steps 3 and 4. An item must clear all per-item checks to proceed; the batch must clear all batch-level checks before any labeling begins.
+
+**Per-item checks (drop on fail)**:
+
+* **<span style="font-size: 14px;">Schema / structural validation</span>**<span style="font-size: 14px;">: Pydantic check — all 7 fields present, non-empty strings where required, `steps`</span> <span style="font-size: 14px;">≥ 3,</span> <span style="background-color: rgb(38, 38, 38);">`tools_required`</span> <span style="font-size: 14px;">≥ 1,</span> <span style="background-color: rgb(38, 38, 38);">`tips`</span> <span style="font-size: 14px;">≥ 1,</span> <span style="background-color: rgb(38, 38, 38);">`safety_info`</span> <span style="font-size: 14px;">non-empty.</span>
+* **<span style="font-size: 14px;">Lightweight per-dimension pre-checks</span>**<span style="font-size: 14px;">: Cheap rule/heuristic gates that screen out obviously bad items on each of the 6 dimensions before spending human or LLM-judge effort on them. Examples: `safety_info` length ≥ 80 chars (D2); generic-phrase block-list like "be careful" / "stay safe" / "good luck" (D2, D6); tool-string block-list like "professional-grade", "trade-only" (D3); tips shorter than N chars are rejected (D6). These are **not** the full 6-dim evaluation — just fast filters.</span>
+
+**Batch-level checks (regenerate on fail)**:
+
+* **<span style="font-size: 14px;">Deduplication</span>**<span style="font-size: 14px;">: Detect near-duplicate items within the generated set (normalized `question`</span> <span style="font-size: 14px;">match or embedding similarity above a threshold). Drop duplicates and log the count removed.</span>
+* **<span style="font-size: 14px;">Distribution thresholds</span>**<span style="font-size: 14px;">: Each of the 5 categories must be ≥ 20% of the generated set — matching the Hugging Face benchmark's uniform distribution (within a small tolerance, e.g., ≥ 18%). If a category is under-represented, iterate the prompt or category weighting and regenerate.</span>
+
+**Response to gate failure**: Items that fail per-item checks are dropped. If the gate pass rate is low, or a batch-level check fails, **iterate on the prompt or switch model** and regenerate Step 1 — do not pass a weak batch to Steps 3–4.
+
+### 3. Labeling on 6 Dimensions (Steps 3 & 4)
+
+Both the human CLI labeler and the LLM-as-Judge produce the same record shape per item — a binary pass/fail for each of the 6 dimensions plus an <span style="font-size: 1em;">`overall_pass`</span> flag. Example:
+
+```
+{
+  "trace_id": "qa_003",
+  "labeler": "human",
+  "answer_completeness": 1,
+  "safety_specificity": 0,
+  "tool_realism": 1,
+  "scope_appropriateness": 1,
+  "context_clarity": 1,
+  "tip_usefulness": 0,
+  "overall_pass": false
+}
+```
+
+The LLM judge record is identical except <span style="font-size: 1em;">`"labeler": "llm_judge"`</span>. The judge must be produced with structured output (Instructor / Pydantic) and a lower temperature than the generator for deterministic scoring.
+
+**Why it matters**: Using the same 6-dim schema for both labelers lets you compute per-dimension agreement, which is the primary calibration signal for the judge.
+
+### 4. Analysis & Visualization (Step 5)
+
+After Steps 3 and 4, aggregate labels and Step 2 gate results into **segment-level metrics**. A segment is a set of items sharing a meaningful attribute:
+
+* <span style="font-size: 14px;">By **category** (appliance, plumbing, electrical, HVAC, general)</span>
+* <span style="font-size: 14px;">By **prompt variant** (baseline vs. corrected generator prompt; baseline vs. revised judge prompt)</span>
+* <span style="font-size: 14px;">Optionally by **difficulty** if you include that field</span>
+
+For each segment compute: per-dim pass rate (human, LLM judge), per-dim human/LLM agreement, overall pass rate. Produce all charts listed in the Visualization Requirements section. Step 5 is the diagnostic input to Step 6.
+
+### 5. Two-Phase Iteration (Step 6)
+
+Step 6 is a **two-phase loop**. Do not conflate the phases — each targets a different prompt.
+
+**Phase A — Judge calibration (iterate the LLM-as-Judge prompt)**:
+
+* <span style="font-size: 14px;">Compute per-dim human/LLM agreement from Step 5.</span>
+* <span style="font-size: 14px;">If any dimension is below 80% agreement, the judge is miscalibrated. Revise the **judge** prompt for that dimension (tighten the rubric, add pass/fail examples, clarify edge cases).</span>
+* <span style="font-size: 14px;">Re-run Step 4 on the same items and recompute agreement. Repeat until every dimension has ≥ 80% agreement.</span>
+* <span style="font-size: 14px;">Only once the judge is calibrated do you move to Phase B.</span>
+
+**Phase B — Generator correction (iterate the generation prompt)**:
+
+* <span style="font-size: 14px;">Rank trace segments by overall pass rate using the now-trusted judge.</span>
+* <span style="font-size: 14px;">Identify the worst segment × worst dimension.</span>
+* <span style="font-size: 14px;">Write a targeted change to the **generation** prompt for the affected category/variant — don't rewrite everything at once.</span>
+* <span style="font-size: 14px;">Re-run Steps 1–5 and compute the before/after improvement ratio.</span>
+
+**Ask clarifying questions** if the failure cause is ambiguous — don't guess at prompt fixes.
+
+### 6. Reliable Structured Output from LLMs
+
+LLMs don't always return valid JSON. Your pipeline must handle malformed responses gracefully by retrying when possible, logging failures, and never crashing on a single bad output. Use Instructor with Pydantic models for both the generator and the judge.
+
+***
+
+## 📦 Deliverables
+
+* **<span style="font-size: 14px;">Working pipeline</span>**<span style="font-size: 14px;">: A Python script (or set of modules) that runs all 6 steps end-to-end</span>
+* **<span style="font-size: 14px;">Generated dataset</span>**<span style="font-size: 14px;">: At least 50 validated Q\&A pairs in JSON/JSONL format from the baseline run</span>
+* **<span style="font-size: 14px;">Data-quality gate report (Step 2)</span>**<span style="font-size: 14px;">: Per-item gate pass rate (schema + per-dim pre-checks), number of items dropped per failing check, number of duplicates removed, per-category counts, and pass/fail on the benchmark-aligned distribution threshold</span>
+* **<span style="font-size: 14px;">Human labels (Step 3)</span>**<span style="font-size: 14px;">: CLI-collected 6-dim pass/fail records for at least 20 items, saved as JSON/CSV</span>
+* **<span style="font-size: 14px;">LLM-as-Judge labels (Step 4)</span>**<span style="font-size: 14px;">: 6-dim pass/fail records for every generated item, saved as JSON/CSV</span>
+* **<span style="font-size: 14px;">Analysis report (Step 5)</span>**<span style="font-size: 14px;">: Segment-level summary (pass rate per dim per segment, human/LLM agreement per dim per segment) plus all charts listed in the Visualization Requirements</span>
+* **<span style="font-size: 14px;">Revised judge prompt (Step 6, Phase A)</span>**<span style="font-size: 14px;">: Iterated LLM-as-Judge prompt with documented changes that raise human/LLM agreement to ≥ 80% on every dimension</span>
+* **<span style="font-size: 14px;">Corrected generator prompt (Step 6, Phase B)</span>**<span style="font-size: 14px;">: Iterated generation prompt with documented changes tied to segment-level findings</span>
+* **<span style="font-size: 14px;">Before/after comparison</span>**<span style="font-size: 14px;">: Per-dimension pass rates from baseline vs. corrected generator run, showing > 80% reduction in overall failure rate</span>
+* **<span style="font-size: 14px;">Per-item trace records (cross-cutting logs)</span>**<span style="font-size: 14px;">: Assembled per-item JSON spanning Steps 1–4 so any label can be audited end-to-end</span>
+* **<span style="font-size: 14px;">README</span>**<span style="font-size: 14px;">: Brief instructions on how to run each step and interpret the results</span>
+
+***
+
+## 🎨 Visualization Requirements
+
+All charts must be generated using **Matplotlib**, **Seaborn**, or **Plotly**. Save each chart as a PNG file in a <span style="font-size: 1em;">`visualizations/`</span> directory.
+
+* **<span style="font-size: 14px;">Per-dimension pass rate</span>**<span style="font-size: 14px;">: Bar chart of pass rate across the 6 dimensions (LLM judge), before and after correction</span>
+* **<span style="font-size: 14px;">Segment heatmap</span>**<span style="font-size: 14px;">: Rows = trace segments (categories or prompt variants), columns = the 6 dimensions, cells = pass rate. This is your primary diagnostic tool for Step 6.</span>
+* **<span style="font-size: 14px;">Human vs. LLM agreement</span>**<span style="font-size: 14px;">: Bar chart of agreement per dimension</span>
+* **<span style="font-size: 14px;">Category distribution vs. benchmark</span>**<span style="font-size: 14px;">: Side-by-side bar chart of generated counts vs. benchmark counts per category (Step 2 output)</span>
+* **<span style="font-size: 14px;">Before/after per-dimension</span>**<span style="font-size: 14px;">: Paired bars per dimension comparing the baseline and corrected runs</span>
+
+**Quality Standard**: All visualizations must include clear titles, labeled axes, appropriate color scales (sequential for rates, diverging for agreement), and legible font sizes. A chart that can't be read at a glance is not a finished chart.
+
+***
+
+## 🔄 Prompt Correction Strategy
+
+Step 6 runs in **two phases**. Treat them as separate loops with separate targets.
+
+### Phase A — Judge Calibration (iterate the LLM-as-Judge prompt)
+
+* **<span style="font-size: 14px;">Compute per-dim human/LLM agreement</span>**<span style="font-size: 14px;"> from Step 5.</span>
+* **<span style="font-size: 14px;">Pick the worst dimension</span>**<span style="font-size: 14px;"> — the one with the lowest agreement.</span>
+* **<span style="font-size: 14px;">Revise the judge prompt</span>**<span style="font-size: 14px;"> for that dimension: tighten the rubric, add pass/fail examples, disambiguate edge cases.</span>
+* **<span style="font-size: 14px;">Re-run Step 4</span>**<span style="font-size: 14px;"> on the same items; recompute agreement.</span>
+* **<span style="font-size: 14px;">Stop when every dimension reaches ≥ 80% agreement.</span>**<span style="font-size: 14px;"> Do not touch the generator until this holds.</span>
+* **<span style="font-size: 14px;">Document every change</span>**<span style="font-size: 14px;">: `Change: Added 3 pass/fail examples for D5 Context Clarity in judge prompt. Reason: human/LLM agreement on D5 was 62%. Outcome: agreement 62% → 86%.`</span>
+
+### Phase B — Generator Correction (iterate the generation prompt)
+
+* **<span style="font-size: 14px;">Rank segments</span>**<span style="font-size: 14px;"> by overall pass rate using the now-trusted judge.</span>
+* **<span style="font-size: 14px;">Pick the worst segment × worst dimension.</span>**
+* **<span style="font-size: 14px;">Write a targeted change</span>**<span style="font-size: 14px;"> to the generation prompt for the affected category/variant — don't rewrite everything at once.</span>
+* **<span style="font-size: 14px;">Document every change</span>**<span style="font-size: 14px;">: `Change: Added explicit "name the specific hazard and the precaution" instruction. Reason: D2 Safety Specificity pass rate was 58% in the electrical segment. Template affected: electrical.`</span>
+* **<span style="font-size: 14px;">Re-run Steps 1–5</span>**<span style="font-size: 14px;"> on the corrected prompt and compute the before/after improvement ratio.</span>
+
+**Success Criteria**:
+
+* <span style="font-size: 14px;">Phase A: Human/LLM agreement ≥ 80% on every dimension.</span>
+* <span style="font-size: 14px;">Phase B: > 80% reduction in overall failure rate across the 6 dimensions.</span>
+* <span style="font-size: 14px;">Corrections must be traceable to specific data (agreement table in Phase A, segment heatmap in Phase B), not intuition.</span>
+
+***
+
+## 📋 Iteration Logs
+
+Maintain a structured log for each prompt correction cycle or pipeline change. Use this format:
+
+```
+### Iteration N: [Brief title]
+- **Date**: YYYY-MM-DD
+- **Change**: What you changed from the previous iteration
+- **Hypothesis**: Why you expected this change to help
+- **Result**: Quantitative outcome (failure rates, quality scores)
+- **Decision**: Keep / revert / modify further
+- **Next step**: What to try next based on this result
+```
+
+Example entries:
+
+| Iteration | Phase    | Change                                                            | Min Human/LLM Agreement | Overall Failure Rate | Decision                                |
+| --------- | -------- | ----------------------------------------------------------------- | ----------------------- | -------------------- | --------------------------------------- |
+| 1         | Baseline | Baseline generator prompt + baseline judge prompt                 | 62% (D5)                | 32%                  | Establish baseline                      |
+| 2         | A        | Added pass/fail examples for D5 Context Clarity in judge prompt   | 86%                     | 32%                  | Judge calibrated (Phase A done)         |
+| 3         | B        | Added hazard-and-precaution rule to electrical generator prompt   | 86%                     | 24%                  | Keep, D2 Safety Specificity dropped 50% |
+| 4         | B        | Restructured steps format with numbered lists in generator prompt | 85%                     | 12%                  | Keep, meets > 80% reduction target      |
+
+***
+
+## 🎯 Evaluation Approach
+
+Your system will be evaluated by running it fresh and examining the outputs. The evaluator will:
+
+* **<span style="font-size: 14px;">Run the baseline pipeline</span>**<span style="font-size: 14px;">: Generate ≥ 50 items; pass them through the Step 2 gate; produce the data-quality gate report; collect human labels on ≥ 20 items and LLM-judge labels on all items</span>
+* **<span style="font-size: 14px;">Check structural validation</span>**<span style="font-size: 14px;">: Confirm ≥ 95% of items pass schema validation within the Step 2 gate</span>
+* **<span style="font-size: 14px;">Review the Step 5 analysis and heatmap</span>**<span style="font-size: 14px;">: Confirm segment-level pass rates and per-dim human/LLM agreement are computed correctly</span>
+* **<span style="font-size: 14px;">Verify Phase A (judge calibration)</span>**<span style="font-size: 14px;">: Confirm the revised judge prompt reaches ≥ 80% human/LLM agreement on every dimension. Inspect the Iteration Log entries for Phase A.</span>
+* **<span style="font-size: 14px;">Run the Phase B pipeline</span>**<span style="font-size: 14px;">: Generate another ≥ 50 items with the corrected generator prompt using the calibrated judge</span>
+* **<span style="font-size: 14px;">Compute the improvement ratio</span>**<span style="font-size: 14px;">:</span>
+
+```
+improvement = (baseline_failure_rate - corrected_failure_rate) / baseline_failure_rate
+```
+
+**Pass threshold: improvement ≥ 0.80** (i.e. failure rate drops by at least 80%)
+
+* **<span style="font-size: 14px;">Check quality thresholds</span>**<span style="font-size: 14px;">: Verify the corrected dataset meets ≥ 80% overall pass rate across all 6 dimensions (LLM judge)</span>
+* **<span style="font-size: 14px;">Inspect prompt corrections</span>**<span style="font-size: 14px;">: Verify that changes are data-driven (traceable to a specific segment's failure on a specific dimension) and documented</span>
+
+A pipeline that generates clean data but shows no improvement does not pass. A pipeline that achieves > 80% improvement but crashes unpredictably does not pass. A pipeline whose human and LLM labels disagree wildly on the same items does not pass — if the judge can't recognize what the human flagged, its scores are meaningless.
+
+### Self-Evaluation Questions
+
+* <span style="font-size: 14px;">Can you explain _why_ a specific item was flagged on a specific dimension?</span>
+* <span style="font-size: 14px;">Does your segment heatmap reveal non-obvious patterns (e.g., one category failing much more than others)?</span>
+* <span style="font-size: 14px;">Are your prompt corrections clearly linked to a specific segment's failure on a specific dimension, or did you just guess?</span>
+* <span style="font-size: 14px;">Does your judge give consistent results if you run it twice on the same item?</span>
+* <span style="font-size: 14px;">On which dimension do the human and the LLM judge disagree the most? What does that say about your judge prompt?</span>
+* <span style="font-size: 14px;">Is the generated category distribution roughly aligned with the benchmark, or is one category over-represented?</span>
+
+***
+
+## 💡 First Principles
+
+**Why use LLMs to generate training data?** Manual data creation is expensive. LLMs can produce hundreds of varied examples per hour at low cost. But they introduce their own failure modes, which is exactly why automated quality evaluation is necessary.
+
+**Why LLM-as-Judge instead of rule-based checks?** Many quality issues (vague tips, overcomplicated solutions, missing safety warnings) require semantic understanding to detect. A rule that checks "does the answer contain the word 'safety'" doesn't catch the difference between a real warning and "be safe out there!"
+
+**Why measure all 6 dimensions separately?** Aggregate quality scores hide the structure of the problem. If 80% of your failures come from one dimension, that's a targeted prompt fix. If failures are evenly distributed, you have a deeper generation problem.
+
+**Why check human vs. LLM agreement?** An LLM judge can be too strict or too lenient. Without a human reference on the same items, you have no way to tell. Comparing per-dimension agreement between the human CLI labeler and the LLM judge reveals whether your judge prompt actually matches reality. If the human passes items the judge fails (or vice versa) on a given dimension, the judge prompt is broken — fix it before trusting its scores.
+
+**Why do prompt corrections need to be data-driven?** Intuitive prompt tweaks are hard to reproduce and often introduce new problems while fixing old ones. Data-driven corrections are traceable, explainable, and give you a feedback loop.
+
+***
+
+## 🌟 Bonus Challenges (Optional)
+
+If you complete the core requirements and want to go further:
+
+### 1. **Difficulty-Tiered Generation**
+
+Add a <span style="font-size: 1em;">`difficulty`</span> field (beginner / intermediate / advanced) to each Q\&A item, and verify that more complex repairs produce proportionally more D3 Tool Realism or D4 Scope Appropriateness failures. Does the difficulty tier correlate with failure patterns?
+
+### 2. **Auto-Correction of Individual Items**
+
+Instead of only correcting prompts, implement a second pass where the LLM regenerates only the flagged fields of a failed item (e.g., rewrite just the <span style="font-size: 1em;">`tips`</span> field for items that fail D6 Tip Usefulness). Track the per-item correction success rate.
+
+### 3. **Evaluation Tracking Across Runs**
+
+Integrate Braintrust or a simple JSON log to track failure rates across multiple pipeline runs, so you can visualize the improvement trend over several correction iterations, not just a single before/after.
+
+### 4. **Safety-Aware Generation Rules**
+
+Add a post-generation rule check (separate from the LLM judge): any item mentioning electrical work or gas lines must contain specific safety keywords. Compare this rule-based safety check to the LLM judge's D2 Safety Specificity score. Where do they agree or disagree?
+
+***
+
+## 🚀 Getting Started Hints
+
+### Recommended Development Order
+
+* **<span style="font-size: 14px;">Study the benchmark</span>**<span style="font-size: 14px;">: Read through 20–30 items from the benchmark dataset before writing any code. Understand what quality looks like.</span>
+* **<span style="font-size: 14px;">Start with schemas</span>**<span style="font-size: 14px;">: Define Pydantic models for the 7-field Q\&A item and the 6-dim label record</span>
+* **<span style="font-size: 14px;">Build one generator</span>**<span style="font-size: 14px;">: Get a single category working end-to-end before parameterizing over all five</span>
+* **<span style="font-size: 14px;">Implement validation</span>**<span style="font-size: 14px;">: Ensure you can catch and categorize schema errors</span>
+* **<span style="font-size: 14px;">Add Step 2 quality checks</span>**<span style="font-size: 14px;">: Dedup + category-distribution comparison against the benchmark</span>
+* **<span style="font-size: 14px;">Add the LLM judge</span>**<span style="font-size: 14px;">: Start with one dimension, confirm it works, then add the other five</span>
+* **<span style="font-size: 14px;">Build the human CLI labeler</span>**<span style="font-size: 14px;">: Small script that prints the item and prompts the reviewer for 6 pass/fail answers</span>
+* **<span style="font-size: 14px;">Calibrate the judge via human agreement</span>**<span style="font-size: 14px;">: If the human and judge disagree on the same items on any dimension, fix the judge prompt before proceeding</span>
+* **<span style="font-size: 14px;">Create the visualizations</span>**<span style="font-size: 14px;">: Per-dim pass rate, segment heatmap, agreement chart, distribution chart</span>
+* **<span style="font-size: 14px;">Write correction strategy</span>**<span style="font-size: 14px;">: Pick the worst segment × worst dimension, write a targeted prompt change</span>
+* **<span style="font-size: 14px;">Run corrected pipeline</span>**<span style="font-size: 14px;">: Re-generate with the improved prompt and produce the before/after comparison</span>
+
+### Common Pitfalls to Avoid
+
+* **<span style="font-size: 14px;">Don't hardcode prompts</span>**<span style="font-size: 14px;">: Keep templates in a dictionary or config file so you can swap them easily</span>
+* **<span style="font-size: 14px;">Don't run the judge at the same temperature as the generator</span>**<span style="font-size: 14px;">: You want deterministic judgments, not creative ones</span>
+* **<span style="font-size: 14px;">Don't skip rate limiting</span>**<span style="font-size: 14px;">: LLM APIs will throttle you; add a small delay between requests</span>
+* **<span style="font-size: 14px;">Don't correct prompts blindly</span>**<span style="font-size: 14px;">: Every change must be justified by the failure data</span>
+* **<span style="font-size: 14px;">Don't use a sample of fewer than 30 items</span>**<span style="font-size: 14px;">: Failure rates are noisy at small scale</span>
+
+### Storage Strategy
+
+* <span style="font-size: 14px;">Use **JSONL** for generated data (streaming-friendly, easy to append)</span>
+* <span style="font-size: 14px;">Use **JSON** for summaries and before/after comparison reports</span>
+* <span style="font-size: 14px;">Use **PNG** for visualizations (widely compatible)</span>
+* <span style="font-size: 14px;">Save baseline and corrected outputs with separate filenames. You'll need both for comparison</span>
+
+***
+
+## 📚 Key Concepts to Understand
+
+Before building, make sure you understand these concepts:
+
+| Concept                                  | Why It Matters Here                                                                                           |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Pydantic schema validation**           | Guarantees every item in your dataset has the right structure before it enters your pipeline                  |
+| **Instructor / structured LLM output**   | Forces LLMs to return schema-compliant JSON instead of free-form text                                         |
+| **LLM-as-Judge pattern**                 | Using one LLM to evaluate the output of another. This is the core quality control mechanism                   |
+| **Prompt templating**                    | Producing varied generation inputs to avoid repetitive, homogeneous output                                    |
+| **Binary failure scoring**               | Translates subjective quality judgments into measurable, comparable numbers                                   |
+| **Trace segments**                       | Grouping items by category or prompt variant so segment-level failures can be pinpointed                      |
+| **Human vs. LLM agreement**              | Using a human CLI labeler on the same items as the LLM judge lets you calibrate the judge per dimension       |
+| **Multi-dimensional quality evaluation** | Measuring quality across multiple independent dimensions reveals which aspects of generation need improvement |
+| **Prompt correction feedback loop**      | Closing the loop from evaluation results back to generation inputs is what makes data pipelines improvable    |
+| **Rate limiting and retry logic**        | LLM APIs have limits. Production pipelines need to handle them gracefully                                     |
+
+***
+
+## ✅ Final Checklist
+
+### Step 1 — Data Generation
+
+* <span style="font-size: 14px;">\[ ] Pipeline generates ≥ 50 Q\&A pairs per run without crashing</span>
+* <span style="font-size: 14px;">\[ ] All generated items include all 7 required fields (`question`,</span> <span style="background-color: rgb(38, 38, 38);">`answer`,</span> <span style="background-color: rgb(38, 38, 38);">`equipment_problem`,</span> <span style="background-color: rgb(38, 38, 38);">`tools_required`,</span> <span style="background-color: rgb(38, 38, 38);">`steps`,</span> <span style="background-color: rgb(38, 38, 38);">`safety_info`,</span> <span style="background-color: rgb(38, 38, 38);">`tips`)</span>
+* <span style="font-size: 14px;">\[ ] ≥ 95% of generated items pass Pydantic schema validation</span>
+* <span style="font-size: 14px;">\[ ] All 5 repair categories are represented in the generated dataset</span>
+* <span style="font-size: 14px;">\[ ] Pipeline handles malformed LLM responses without crashing</span>
+
+### Step 2 — Data Quality Gate
+
+* <span style="font-size: 14px;">\[ ] Schema/structural validation (Pydantic) applied per item; failing items dropped</span>
+* <span style="font-size: 14px;">\[ ] Lightweight per-dimension pre-checks applied per item across all 6 dimensions; failing items dropped</span>
+* <span style="font-size: 14px;">\[ ] Deduplication applied within the generated set; count of removed duplicates reported</span>
+* <span style="font-size: 14px;">\[ ] Per-category distribution of the generated set computed</span>
+* <span style="font-size: 14px;">\[ ] Each of the 5 categories ≥ 20% of the generated set (benchmark-aligned, within tolerance); otherwise prompt/model is iterated and Step 1 regenerated</span>
+* <span style="font-size: 14px;">\[ ] Gate pass rate and per-check drop counts reported in the data-quality report</span>
+* <span style="font-size: 14px;">\[ ] Only items that clear the gate proceed to Steps 3–4</span>
+
+### Step 3 — Human Labeling (CLI)
+
+* <span style="font-size: 14px;">\[ ] Python CLI labeler walks through each item and collects binary pass/fail on all 6 dimensions</span>
+* <span style="font-size: 14px;">\[ ] At least 20 items labeled by the human reviewer</span>
+* <span style="font-size: 14px;">\[ ] Labels saved to JSON/CSV with</span> <span style="background-color: rgb(38, 38, 38);">`trace_id`</span> <span style="font-size: 14px;">per item</span>
+
+### Step 4 — LLM-as-Judge
+
+* <span style="font-size: 14px;">\[ ] LLM judge scores all 6 dimensions for every generated item</span>
+* <span style="font-size: 14px;">\[ ] Judge uses structured output (Instructor / Pydantic)</span>
+* <span style="font-size: 14px;">\[ ] Judge uses a lower temperature than the generator</span>
+* <span style="font-size: 14px;">\[ ] Labels saved to JSON/CSV with</span> <span style="background-color: rgb(38, 38, 38);">`trace_id`</span> <span style="font-size: 14px;">per item</span>
+
+### Step 5 — Analysis & Visualization
+
+* <span style="font-size: 14px;">\[ ] Segment-level summary computed (per-dim pass rate per segment for both human and LLM judge)</span>
+* <span style="font-size: 14px;">\[ ] Per-dim human/LLM agreement computed per segment and overall</span>
+* <span style="font-size: 14px;">\[ ] Items grouped into trace segments (by category and by prompt variant; optionally by difficulty)</span>
+* <span style="font-size: 14px;">\[ ] All charts produced and saved (see Visualizations subsection below)</span>
+
+### Step 6 — Iteration (Judge Calibration → Generator Correction)
+
+**Phase A — Judge calibration**
+
+* <span style="font-size: 14px;">\[ ] Worst-agreement dimension identified from Step 5</span>
+* <span style="font-size: 14px;">\[ ] Judge prompt revised with documented reason (dimension + before/after agreement)</span>
+* <span style="font-size: 14px;">\[ ] Step 4 re-run; agreement recomputed</span>
+* <span style="font-size: 14px;">\[ ] All 6 dimensions reach ≥ 80% human/LLM agreement before moving to Phase B</span>
+
+**Phase B — Generator correction**
+
+* <span style="font-size: 14px;">\[ ] Worst segment × worst dimension identified using the calibrated judge</span>
+* <span style="font-size: 14px;">\[ ] Generator prompt revised with documented reason (segment + dimension + pass rate)</span>
+* <span style="font-size: 14px;">\[ ] Steps 1–5 re-run with the corrected generator prompt</span>
+* <span style="font-size: 14px;">\[ ] Baseline overall failure rate ≥ 15% (pipeline can detect real problems)</span>
+* <span style="font-size: 14px;">\[ ] Post-correction overall failure rate ≤ 20% of baseline (> 80% reduction)</span>
+* <span style="font-size: 14px;">\[ ] Post-correction dataset meets ≥ 80% overall pass rate across the 6 dimensions</span>
+* <span style="font-size: 14px;">\[ ] Before/after comparison clearly reported per dimension</span>
+
+### Visualizations
+
+* <span style="font-size: 14px;">\[ ] Per-dimension pass-rate chart (before and after) saved</span>
+* <span style="font-size: 14px;">\[ ] Segment heatmap (segments × 6 dimensions) saved</span>
+* <span style="font-size: 14px;">\[ ] Human vs. LLM agreement chart (before and after Phase A) saved</span>
+* <span style="font-size: 14px;">\[ ] Category distribution vs. benchmark chart saved</span>
+* <span style="font-size: 14px;">\[ ] All charts saved as PNG in</span> <span style="background-color: rgb(38, 38, 38);">`visualizations/`</span>
+
+### Logging & Evidence (cross-cutting)
+
+* <span style="font-size: 14px;">\[ ] Step 1 log: prompt variant, category, timestamp, model, raw response per item</span>
+* <span style="font-size: 14px;">\[ ] Step 2 log: per-item gate result (which checks passed/failed), batch dedup + distribution outcome</span>
+* <span style="font-size: 14px;">\[ ] Step 3 log: per-item human label record with</span> <span style="background-color: rgb(38, 38, 38);">`trace_id`, labeler, 6-dim pass/fail, timestamp</span>
+* <span style="font-size: 14px;">\[ ] Step 4 log: per-item LLM-judge label record with</span> <span style="background-color: rgb(38, 38, 38);">`trace_id`, judge prompt version, 6-dim pass/fail, timestamp</span>
+* <span style="font-size: 14px;">\[ ] Step 5 log: segment-level metrics JSON + all chart PNGs</span>
+* <span style="font-size: 14px;">\[ ] Step 6 log: Iteration Log entry for every prompt change (generator or judge)</span>
+* <span style="font-size: 14px;">\[ ] Per-item trace record (assembled across Steps 1–4) saved so any item can be audited end-to-end</span>
+
+### Iteration Logs
+
+* <span style="font-size: 14px;">\[ ] Iteration log maintained with structured entries</span>
+* <span style="font-size: 14px;">\[ ] Each prompt correction cycle documented with hypothesis, result, and decision</span>
+* <span style="font-size: 14px;">\[ ] At least 4 iteration entries recorded</span>
+
+### Code Quality
+
+* <span style="font-size: 14px;">\[ ] Code is modular with clear step separation (generation, quality, human labeling, LLM judge, logging, correction)</span>
+* <span style="font-size: 14px;">\[ ] Pydantic models for all structured data (Q\&A schema and 6-dim label record)</span>
+* <span style="font-size: 14px;">\[ ] Error handling for LLM API calls (rate limits, malformed responses)</span>
+
+**Remember**: This isn't about following a step-by-step tutorial. It's about understanding the problem, making data-driven decisions, and proving your solution works through rigorous evaluation. The goal isn't a clean pipeline. It's a _provably better_ pipeline. Good luck!
+
+​
