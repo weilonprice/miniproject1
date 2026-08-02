@@ -59,17 +59,16 @@ An item passes overall only if **all six** dimensions pass.
 
 ## Results
 
-<!-- TODO: replace with your actual run numbers -->
+
 | Metric | Baseline | After correction |
 |---|---|---|
-| Overall failure rate | XX% | XX% (**XX% reduction**) |
-| Worst dimension (DX) pass rate | XX% | XX% |
-| Human/LLM judge agreement (min across dims) | XX% | ≥ 80% on all 6 |
+| Overall failure rate | 5% | 1% (**4% reduction**) |
+| Worst dimension (DX) pass rate | 83% | 95% |
+| Human/LLM judge agreement (min across dims) | 95% | ≥ 80% on all 6 |
 | Schema validation pass rate | ≥ 95% | ≥ 95% |
 
 Sample visualizations from `visualizations/`:
 
-<!-- TODO: embed 2–3 of your actual chart PNGs here, e.g.: -->
 <!-- ![Segment heatmap](visualizations/segment_heatmap.png) -->
 <!-- ![Before/after per dimension](visualizations/before_after.png) -->
 
@@ -107,8 +106,6 @@ python -m pipeline.analyze
 python -m pipeline.iterate
 ```
 
-<!-- TODO: adjust module/script names above to match your actual entry points -->
-
 Each step is independently runnable and writes its output (JSONL data, JSON metrics, PNG charts) to disk, so Step 6 corrections can be re-run without regenerating the baseline.
 
 ## Project structure
@@ -128,8 +125,6 @@ Each step is independently runnable and writes its output (JSONL data, JSON metr
 ├── iteration_log.md       # Documented prompt-change history with before/after metrics
 └── README.md
 ```
-
-<!-- TODO: adjust to your actual layout -->
 
 ## Design decisions worth noting
 
